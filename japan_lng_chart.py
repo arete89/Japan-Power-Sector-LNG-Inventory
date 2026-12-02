@@ -27,6 +27,10 @@ Usage
   # Cache your browser's aws-waf-token for automated live downloads:
   python3 japan_lng_chart.py --set-token "<paste value from browser DevTools>"
 
+  # Hand-enter the current-year month-end figures read off the chart image
+  # (the only column the script can't auto-parse — see "How the data is sourced"):
+  python3 japan_lng_chart.py --read-chart
+
   # First-time / historical backfill from Wayback Machine archive:
   python3 japan_lng_chart.py --bootstrap
 
@@ -50,7 +54,9 @@ import argparse
 import calendar
 import io
 import json
+import os
 import re
+import subprocess
 import sys
 import time
 from datetime import date, timedelta
@@ -159,10 +165,16 @@ def parse_pdf(pdf_bytes: bytes) -> tuple[int, int, int, dict]:
     if dm:
         pub_year  = 2018 + int(dm.group(1))
         pub_month = int(dm.group(2))
+        pub_day   = int(dm.group(3))
     else:
         today     = date.today()
         pub_year  = today.year
         pub_month = today.month
+        pub_day   = today.day
+    try:
+        pub_date = date(pub_year, pub_month, pub_day).isoformat()
+    except ValueError:
+        pub_date = None
 
     # 5-yr average footnote. Wording varies by edition:
     #   "2021～2025年平均"   (calendar-year window)
@@ -208,6 +220,7 @@ def parse_pdf(pdf_bytes: bytes) -> tuple[int, int, int, dict]:
         "weekly":       weekly,
         "monthly_prev": monthly_prev,
         "monthly_avg":  monthly_avg,
+        "pub_date":     pub_date,
     }
 
 
@@ -547,11 +560,14 @@ def merge(stored: dict, parsed: dict) -> dict:
     """
     stored.setdefault("weekly",       {}).update(parsed["weekly"])
     stored.setdefault("monthly_prev", {}).update(parsed["monthly_prev"])
+    # Text-parsed averages are exact, so they overwrite any chart-read estimates.
+    # Each N-year window has its own key, so different windows never mix.
     for key, months in parsed.get("monthly_avg", {}).items():
-        existing = stored.setdefault("monthly_avg", {}).setdefault(key, {})
-        for month, value in months.items():
-            if month not in existing:   # don't overwrite manually-corrected avg values
-                existing[month] = value
+        stored.setdefault("monthly_avg", {}).setdefault(key, {}).update(months)
+    # Track the latest publication date seen (used in the chart title).
+    pub = parsed.get("pub_date")
+    if pub and pub > stored.get("pub_date", ""):
+        stored["pub_date"] = pub
     return stored
 
 
@@ -636,11 +652,18 @@ def generate_chart(pub_year: int, avg_start: int, avg_end: int, stored: dict) ->
     ax.xaxis.set_minor_locator(mdates.WeekdayLocator(byweekday=0))
     ax.set_xlim(date(_BASE_YEAR, 1, 1), date(_BASE_YEAR, 12, 31))
 
+    # Latest publication date (DD/MM/YYYY) from the PDF header; fall back to year.
+    pub_iso = stored.get("pub_date")
+    try:
+        latest_label = date.fromisoformat(pub_iso).strftime("%d/%m/%Y")
+    except (TypeError, ValueError):
+        latest_label = str(pub_year)
+
     ax.set_ylabel("mn t", fontsize=12)
     ax.set_title(
         f"Japan Power Sector LNG Inventory\n"
         f"Source: METI Agency for Natural Resources and Energy"
-        f"  |  Latest data: {pub_year}",
+        f"  |  Latest data: {latest_label}",
         fontsize=13, fontweight="bold", pad=12,
     )
     # Legend below the x-axis (horizontal) so it never overlaps the data lines.
@@ -832,6 +855,80 @@ def write_excel(stored: dict, pub_year: int, chart_img: Path | None) -> None:
           f"({len(weekly)} weekly rows, {len(_MONTH_ABBR)} monthly rows)")
 
 
+# ── Interactive current-year month-end entry ─────────────────────────────────
+
+def _open_file(path: Path) -> None:
+    """Open a file in the OS default viewer (best effort, never raises)."""
+    try:
+        if sys.platform == "darwin":
+            subprocess.run(["open", str(path)], check=False)
+        elif os.name == "nt":
+            os.startfile(str(path))          # type: ignore[attr-defined]
+        else:
+            subprocess.run(["xdg-open", str(path)], check=False)
+    except Exception:
+        pass
+
+
+def read_chart_interactive(stored: dict) -> None:
+    """
+    Fill the current-year month-end column (the chart's red line) by hand.
+
+    The bottom chart is a raster image the script cannot parse, so this opens it
+    and prompts for each completed month's value. Enter keeps the current value;
+    'q' finishes early. The workbook is rebuilt afterwards.
+    """
+    # Make sure we have the latest PDF + its chart image.
+    if PDF_FILE.exists():
+        pdf_bytes = PDF_FILE.read_bytes()
+    else:
+        print("No local PDF found — downloading the latest ...")
+        pdf_bytes, _ = download_pdf_live()
+        PDF_FILE.write_bytes(pdf_bytes)
+
+    pub_year, _, _, parsed = parse_pdf(pdf_bytes)
+    stored = merge(stored, parsed)       # keep pub_date / refs current
+    chart_img = extract_chart_image(pdf_bytes)
+
+    year = str(pub_year)
+    col = stored.setdefault("monthly_chart", {}).setdefault(year, {})
+
+    # A month is "completed" if it ends before the publication month.
+    try:
+        pub_month = date.fromisoformat(stored.get("pub_date")).month
+    except (TypeError, ValueError):
+        pub_month = date.today().month
+
+    print("\n" + "=" * 68)
+    print(f"  Enter {year} month-end values — the RED line in the PDF chart")
+    print("=" * 68)
+    if chart_img:
+        print(f"  Chart image: {chart_img}")
+        _open_file(chart_img)
+        print("  (opened in your default viewer — read the red line's 月末 labels)")
+    print("  Press Enter to keep the shown value, type a number to set it,")
+    print("  or 'q' to finish.  Only completed months are listed.\n")
+
+    for mnum in range(1, pub_month):
+        key = str(mnum)
+        cur = col.get(key)
+        shown = f"[{cur}]" if cur is not None else "[blank]"
+        raw = input(f"  {_MONTH_ABBR[mnum - 1]} {year} month-end {shown}: ").strip()
+        if raw.lower() == "q":
+            break
+        if raw == "":
+            continue
+        try:
+            col[key] = int(round(float(raw)))
+        except ValueError:
+            print("    (not a number — kept previous value)")
+
+    save_data(stored)
+    print("\n  Rebuilding workbook ...")
+    write_excel(stored, pub_year, chart_img)
+    print(f"  Done → {XLSX_FILE}")
+
+
 # ── Main ─────────────────────────────────────────────────────────────────────
 
 def main() -> None:
@@ -852,6 +949,13 @@ def main() -> None:
         dest="set_token",
         help="Cache the aws-waf-token cookie value for automated live downloads.",
     )
+    parser.add_argument(
+        "--read-chart",
+        action="store_true",
+        dest="read_chart",
+        help="Interactively enter the current-year month-end values read from "
+             "the PDF's bottom chart (the one column the script can't auto-parse).",
+    )
     args = parser.parse_args()
 
     # --set-token: save WAF token and exit
@@ -862,6 +966,11 @@ def main() -> None:
         return
 
     stored = load_data()
+
+    # --read-chart: hand-enter the current-year month-end column, then exit
+    if args.read_chart:
+        read_chart_interactive(stored)
+        return
 
     if args.bootstrap:
         print("=== Bootstrapping from NDL WARP archive ===")
